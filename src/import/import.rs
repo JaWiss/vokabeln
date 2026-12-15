@@ -1,9 +1,8 @@
 use std::fs;
 
-pub fn importFile(path: string, level: string) {
-    let content: string = fs::read_to_string(path)?;
-    let mut newFileName: String = String::from("level");
-    newFileName.push_str(level);
-    newFileName.push_str(".json");
-    fs::write(newFileName);
+pub fn import_file(path: &str, level: &str) -> std::io::Result<String> {
+    let content = fs::read_to_string(path)?;
+    let new_file_name = format!("level{}.json", level);
+    fs::write(&new_file_name, content)?;
+    Ok(new_file_name)
 }
