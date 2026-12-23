@@ -24,11 +24,11 @@ const START_ANZAHL: usize = 20;
 /// Serie (richtige Antworten in Folge), ab der neue Wörter kommen dürfen:
 /// MIN_SERIE + Wortschatz / WOERTER_PRO_STUFE, höchstens MAX_SERIE.
 const MIN_SERIE: u32 = 2;
-const MAX_SERIE: u32 = 12;
-const WOERTER_PRO_STUFE: usize = 14;
+const MAX_SERIE: u32 = 10;
+const WOERTER_PRO_STUFE: usize = 15;
 
 /// Wahrscheinlichkeit, dass bei erreichter Serie tatsächlich ein neues Wort kommt.
-const NEUE_WOERTER_CHANCE: f64 = 0.33;
+const NEUE_WOERTER_CHANCE: f64 = 0.25;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions::default();
@@ -88,6 +88,7 @@ enum Modus {
     Karteikarten,
     Eingabe,
     Auswahl,
+    Bloecke,
     Dateien,
     Importieren,
 }
@@ -332,6 +333,16 @@ fn speichere_datei(datei: &LernDatei) -> Result<(), String> {
 
 // ---------- Zufall ----------
 
+/// Anzahl der Blöcke, wenn `anzahl` Wörter in Blöcke zu je `groesse` Wörtern aufgeteilt werden.
+fn anzahl_bloecke(anzahl: usize, groesse: usize) -> usize {
+    anzahl.div_ceil(groesse.max(1))
+}
+
+/// Serien-Limit für einen Wortschatz dieser Größe (2 bis 10 richtige Antworten in Folge).
+fn limit_fuer(wortschatz: usize) -> u32 {
+    (MIN_SERIE + (wortschatz / WOERTER_PRO_STUFE) as u32).min(MAX_SERIE)
+}
+
 /// Gewicht einer Vokabel anhand der Daten aus der JSON (attempts, successes).
 /// Je höher das Gewicht, desto wahrscheinlicher wird die Vokabel gefragt.
 ///
@@ -414,6 +425,12 @@ struct VokabelApp {
     // Lernfortschritt dieser Sitzung (steht nicht in der JSON)
     streak: u32,                  // richtige Antworten in Folge
     freigegeben: HashSet<String>, // neue Wörter, die schon ins Training aufgenommen wurden
+    reset_abfrage: bool, // Sicherheitsabfrage für "alles zurücksetzen" offen?
+
+    // Blöcke-Modus
+    block_groesse: usize,                         // Wörter pro Block
+    bloecke_gewaehlt: HashSet<(String, usize)>,   // (Dateipfad, Blocknummer)
+    block_abfrage: Modus,                         // Karteikarten / Eingabe / Auswahl
 
     // Import
     import_pfad: String,
@@ -451,6 +468,10 @@ impl Default for VokabelApp {
             speicher_fehler: None,
             streak: 0,
             freigegeben: HashSet::new(),
+            reset_abfrage: false,
+            block_groesse: 10,
+            bloecke_gewaehlt: HashSet::new(),
+            block_abfrage: Modus::Eingabe,
             import_pfad: String::new(),
             import_sprache: String::new(),
             import_name: String::new(),
@@ -469,17 +490,44 @@ impl VokabelApp {
         self.neue_frage();
     }
 
-    /// Alle Vokabeln der aktiven Dateien als (Datei-Index, Eintrag-Index).
+    /// Alle Vokabeln, die gerade abgefragt werden dürfen, als (Datei-Index, Eintrag-Index).
+    /// Normal: alle Vokabeln der angehakten Dateien.
+    /// Im Blöcke-Modus: nur die Vokabeln der ausgewählten Blöcke.
     fn pool(&self) -> Vec<(usize, usize)> {
         let mut pool = Vec::new();
-        for (d, datei) in self.dateien.iter().enumerate() {
-            if datei.aktiv {
-                for e in 0..datei.eintraege.len() {
-                    pool.push((d, e));
+        if self.modus == Modus::Bloecke {
+            let groesse = self.block_groesse.max(1);
+            for (d, datei) in self.dateien.iter().enumerate() {
+                let n = datei.eintraege.len();
+                for b in 0..anzahl_bloecke(n, groesse) {
+                    if self.bloecke_gewaehlt.contains(&(datei.pfad.clone(), b)) {
+                        let von = b * groesse;
+                        let bis = ((b + 1) * groesse).min(n);
+                        for e in von..bis {
+                            pool.push((d, e));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (d, datei) in self.dateien.iter().enumerate() {
+                if datei.aktiv {
+                    for e in 0..datei.eintraege.len() {
+                        pool.push((d, e));
+                    }
                 }
             }
         }
         pool
+    }
+
+    /// Die Abfrageart, die gerade gilt (im Blöcke-Modus die dort gewählte).
+    fn abfrage_modus(&self) -> Modus {
+        if self.modus == Modus::Bloecke {
+            self.block_abfrage
+        } else {
+            self.modus
+        }
     }
 
     fn aktueller_eintrag(&self) -> Option<&VokabelEintrag> {
@@ -511,15 +559,55 @@ impl VokabelApp {
             || (!self.freigegeben.is_empty() && self.freigegeben.contains(&self.eintrag_key(p)))
     }
 
+    /// (Wortschatz, Gesamtzahl): Wörter im Wortschatz und alle Wörter der angehakten Dateien.
+    fn wortschatz_groesse(&self) -> (usize, usize) {
+        let pool = self.pool();
+        let aktiv = pool.iter().filter(|&&p| self.ist_aktiv(p)).count();
+        (aktiv, pool.len())
+    }
+
     /// Wie viele richtige Antworten in Folge nötig sind, bevor neue Wörter kommen dürfen.
-    /// Je größer der Wortschatz, desto länger die Serie (3 bis 15).
+    /// Je größer der Wortschatz, desto länger die Serie.
     fn streak_limit(&self) -> u32 {
-        let wortschatz = self
+        limit_fuer(self.wortschatz_groesse().0)
+    }
+
+    /// Setzt den gesamten Fortschritt zurück: attempts und successes aller geladenen Dateien
+    /// (auch nicht angehakter) werden auf 0 gesetzt und gespeichert. Außerdem werden
+    /// Serie, aufgenommene neue Wörter und die Sitzungsstatistik gelöscht.
+    fn alles_zuruecksetzen(&mut self) {
+        let mut fehler: Option<String> = None;
+        for datei in self.dateien.iter_mut() {
+            for e in datei.eintraege.iter_mut() {
+                e.attempts = 0;
+                e.successes = 0;
+            }
+            if let Err(msg) = speichere_datei(datei) {
+                fehler = Some(msg);
+            }
+        }
+        self.speicher_fehler = fehler;
+        self.freigegeben.clear();
+        self.streak = 0;
+        self.richtig = 0;
+        self.falsch = 0;
+        self.neue_frage();
+    }
+
+    /// Nimmt per Knopfdruck bis zu `anzahl` zufällige neue Wörter in den Wortschatz auf.
+    fn neue_woerter_aufnehmen(&mut self, anzahl: usize) {
+        let mut neue: Vec<(usize, usize)> = self
             .pool()
             .into_iter()
-            .filter(|&p| self.ist_aktiv(p))
-            .count();
-        (MIN_SERIE + (wortschatz / WOERTER_PRO_STUFE) as u32).min(MAX_SERIE)
+            .filter(|&p| !self.ist_aktiv(p))
+            .collect();
+        let n = neue.len().min(anzahl);
+        for i in 0..n {
+            let j = i + self.rng.below(neue.len() - i);
+            neue.swap(i, j);
+            let key = self.eintrag_key(neue[i]);
+            self.freigegeben.insert(key);
+        }
     }
 
     /// Wählt die nächste Vokabel:
@@ -619,7 +707,7 @@ impl VokabelApp {
             Richtung::Gemischt => self.rng.below(2) == 0,
         };
 
-        if self.modus == Modus::Auswahl {
+        if self.abfrage_modus() == Modus::Auswahl {
             self.baue_optionen(&pool);
         }
     }
@@ -647,6 +735,21 @@ impl VokabelApp {
             let a = eintrag.antwort(vor);
             if a != richtige && !kandidaten.iter().any(|k| k == a) {
                 kandidaten.push(a.to_owned());
+            }
+        }
+
+        // Ist der Pool zu klein (z. B. kleiner Block), mit Wörtern aus allen Dateien auffüllen
+        if kandidaten.len() < 3 {
+            for (d, datei) in self.dateien.iter().enumerate() {
+                for (e, eintrag) in datei.eintraege.iter().enumerate() {
+                    if (d, e) == cur || eintrag.sprachen(vor).1 != antwort_sprache {
+                        continue;
+                    }
+                    let a = eintrag.antwort(vor);
+                    if a != richtige && !kandidaten.iter().any(|k| k == a) {
+                        kandidaten.push(a.to_owned());
+                    }
+                }
             }
         }
 
@@ -820,7 +923,7 @@ impl VokabelApp {
     fn ui_auswahl(&mut self, ui: &mut egui::Ui, e: &VokabelEintrag) {
         self.ui_frage(ui, e);
 
-        if self.pool().len() < 4 {
+        if self.optionen.len() < 4 {
             ui.colored_label(
                 Color32::YELLOW,
                 "Hinweis: Mit weniger als 4 Vokabeln gibt es auch weniger Antwortmöglichkeiten.",
@@ -857,6 +960,121 @@ impl VokabelApp {
         }
     }
 
+    fn ui_bloecke(&mut self, ui: &mut egui::Ui) {
+        let mut geaendert = false;
+        let alte_abfrage = self.block_abfrage;
+
+        ui.horizontal(|ui| {
+            ui.label("Wörter pro Block:");
+            if ui
+                .add(egui::DragValue::new(&mut self.block_groesse).range(1..=500))
+                .changed()
+            {
+                self.bloecke_gewaehlt.clear(); // Blockgrenzen ändern sich → Auswahl zurücksetzen
+                geaendert = true;
+            }
+            ui.add_space(12.0);
+            ui.label("Abfrageart:");
+            ui.selectable_value(&mut self.block_abfrage, Modus::Karteikarten, "Karteikarten");
+            ui.selectable_value(&mut self.block_abfrage, Modus::Eingabe, "Eingabe");
+            ui.selectable_value(&mut self.block_abfrage, Modus::Auswahl, "Multiple Choice");
+        });
+        if alte_abfrage != self.block_abfrage {
+            geaendert = true;
+        }
+
+        let groesse = self.block_groesse.max(1);
+        egui::CollapsingHeader::new("Blöcke auswählen")
+            .default_open(true)
+            .show(ui, |ui| {
+                if self.dateien.is_empty() {
+                    ui.label("Noch keine Dateien. Importiere zuerst eine CSV-Datei.");
+                    return;
+                }
+                ui.small("Die Blöcke entstehen aus der Reihenfolge der Wörter in der Datei. Die Häkchen im Tab „Dateien“ gelten hier nicht.");
+                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                    for datei in &self.dateien {
+                        let n = datei.eintraege.len();
+                        let anzahl = anzahl_bloecke(n, groesse);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {} ({} Blöcke)",
+                                    datei.sprache, datei.name, anzahl
+                                ))
+                                .strong(),
+                            );
+                            if ui.small_button("Alle").clicked() {
+                                for b in 0..anzahl {
+                                    self.bloecke_gewaehlt.insert((datei.pfad.clone(), b));
+                                }
+                                geaendert = true;
+                            }
+                            if ui.small_button("Keine").clicked() {
+                                for b in 0..anzahl {
+                                    self.bloecke_gewaehlt.remove(&(datei.pfad.clone(), b));
+                                }
+                                geaendert = true;
+                            }
+                        });
+
+                        ui.horizontal_wrapped(|ui| {
+                            for b in 0..anzahl {
+                                let von = b * groesse;
+                                let bis = ((b + 1) * groesse).min(n);
+                                let versuche: u32 =
+                                    datei.eintraege[von..bis].iter().map(|e| e.attempts).sum();
+                                let erfolge: u32 =
+                                    datei.eintraege[von..bis].iter().map(|e| e.successes).sum();
+
+                                let mut gewaehlt =
+                                    self.bloecke_gewaehlt.contains(&(datei.pfad.clone(), b));
+                                let prozent = if versuche > 0 {
+                                    erfolge as f64 / versuche as f64 * 100.0
+                                } else {
+                                    0.0
+                                };
+                                let antwort = ui
+                                    .checkbox(
+                                        &mut gewaehlt,
+                                        format!(
+                                            "{}: {}–{}  ({}/{})",
+                                            b + 1,
+                                            von + 1,
+                                            bis,
+                                            erfolge,
+                                            versuche
+                                        ),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Wörter {}–{}\nrichtige Antworten / Versuche: {}/{} ({:.0} %)",
+                                        von + 1,
+                                        bis,
+                                        erfolge,
+                                        versuche,
+                                        prozent
+                                    ));
+                                if antwort.changed() {
+                                    if gewaehlt {
+                                        self.bloecke_gewaehlt.insert((datei.pfad.clone(), b));
+                                    } else {
+                                        self.bloecke_gewaehlt.remove(&(datei.pfad.clone(), b));
+                                    }
+                                    geaendert = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+
+        if geaendert {
+            self.neue_frage();
+        }
+    }
+
     fn ui_dateien(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(format!("{} Vokabeldateien gefunden", self.dateien.len()));
@@ -873,6 +1091,26 @@ impl VokabelApp {
             ui.label("Noch keine Dateien. Importiere eine CSV-Datei im Tab „Importieren“.");
             return;
         }
+
+        // Gesamten Fortschritt zurücksetzen (mit Sicherheitsabfrage)
+        if self.reset_abfrage {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    Color32::YELLOW,
+                    "Wirklich den gesamten Fortschritt aller Dateien löschen?",
+                );
+                if ui.button("Ja, alles zurücksetzen").clicked() {
+                    self.alles_zuruecksetzen();
+                    self.reset_abfrage = false;
+                }
+                if ui.button("Abbrechen").clicked() {
+                    self.reset_abfrage = false;
+                }
+            });
+        } else if ui.button("Gesamten Fortschritt zurücksetzen").clicked() {
+            self.reset_abfrage = true;
+        }
+        ui.separator();
 
         let mut geaendert = false;
         let mut zuruecksetzen: Option<usize> = None;
@@ -1076,6 +1314,7 @@ impl eframe::App for VokabelApp {
                 ui.selectable_value(&mut self.modus, Modus::Karteikarten, "Karteikarten");
                 ui.selectable_value(&mut self.modus, Modus::Eingabe, "Eingabe");
                 ui.selectable_value(&mut self.modus, Modus::Auswahl, "Multiple Choice");
+                ui.selectable_value(&mut self.modus, Modus::Bloecke, "Blöcke");
                 ui.selectable_value(&mut self.modus, Modus::Dateien, "Dateien");
                 ui.selectable_value(&mut self.modus, Modus::Importieren, "Importieren");
             });
@@ -1097,7 +1336,8 @@ impl eframe::App for VokabelApp {
                     self.neue_frage();
                 }
 
-                let serien_limit = self.streak_limit();
+                let (wortschatz, gesamt) = self.wortschatz_groesse();
+                let serien_limit = limit_fuer(wortschatz);
                 ui.horizontal(|ui| {
                     ui.label(format!(
                         "Diese Sitzung: ✔ {}   ✘ {}   |   Serie: {} (neue Wörter ab {})",
@@ -1108,6 +1348,20 @@ impl eframe::App for VokabelApp {
                         self.falsch = 0;
                     }
                 });
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Wortschatz: {wortschatz} von {gesamt} Wörtern"))
+                            .strong(),
+                    );
+                    let noch_neue = gesamt > wortschatz;
+                    if ui
+                        .add_enabled(noch_neue, egui::Button::new("+5 neue Wörter").small())
+                        .clicked()
+                    {
+                        self.neue_woerter_aufnehmen(5);
+                    }
+                });
             }
 
             if let Some(fehler) = &self.speicher_fehler {
@@ -1116,14 +1370,23 @@ impl eframe::App for VokabelApp {
 
             ui.separator();
 
+            if self.modus == Modus::Bloecke {
+                self.ui_bloecke(ui);
+                ui.separator();
+            }
+
             match self.modus {
                 Modus::Dateien => self.ui_dateien(ui),
                 Modus::Importieren => self.ui_importieren(ui),
                 _ => match self.aktueller_eintrag().cloned() {
                     None => {
-                        ui.label("Keine Vokabeln aktiv. Importiere eine Datei oder hake im Tab „Dateien“ eine an.");
+                        if self.modus == Modus::Bloecke {
+                            ui.label("Wähle oben mindestens einen Block aus.");
+                        } else {
+                            ui.label("Keine Vokabeln aktiv. Importiere eine Datei oder hake im Tab „Dateien“ eine an.");
+                        }
                     }
-                    Some(e) => match self.modus {
+                    Some(e) => match self.abfrage_modus() {
                         Modus::Karteikarten => self.ui_karteikarten(ui, &e),
                         Modus::Eingabe => self.ui_eingabe(ui, &e),
                         Modus::Auswahl => self.ui_auswahl(ui, &e),
