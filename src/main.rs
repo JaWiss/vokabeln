@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,6 +29,12 @@ const WOERTER_PRO_STUFE: usize = 15;
 
 /// Wahrscheinlichkeit, dass bei erreichter Serie tatsächlich ein neues Wort kommt.
 const NEUE_WOERTER_CHANCE: f64 = 0.25;
+
+/// Blöcke-Modus: flachere Gewichte, damit auch sichere Wörter oft vorkommen.
+const BLOCK_MIN_GEWICHT: f64 = 0.3;
+
+/// Blöcke-Modus: Wörter, die lange nicht gefragt wurden, bekommen bis zu (1 + dieser Wert)-fach Gewicht.
+const BLOCK_MAX_ALTER_BONUS: f64 = 3.0;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions::default();
@@ -360,6 +366,15 @@ fn gewicht(e: &VokabelEintrag) -> f64 {
     MIN_GEWICHT + fehlerquote * fehlerquote
 }
 
+/// Gewicht im Blöcke-Modus: Fehlerquote plus hohes Mindestgewicht (ohne Quadrat).
+/// Schwierige Wörter kommen etwa 3-mal so oft wie sichere, aber keines wird selten.
+fn gewicht_block(e: &VokabelEintrag) -> f64 {
+    let versuche = e.attempts as f64;
+    let fehler = e.attempts.saturating_sub(e.successes) as f64;
+    let fehlerquote = (fehler + 1.0) / (versuche + 2.0);
+    BLOCK_MIN_GEWICHT + fehlerquote
+}
+
 /// Minimaler Zufallsgenerator (xorshift), damit kein extra Crate nötig ist.
 struct Rng(u64);
 
@@ -431,6 +446,8 @@ struct VokabelApp {
     block_groesse: usize,                         // Wörter pro Block
     bloecke_gewaehlt: HashSet<(String, usize)>,   // (Dateipfad, Blocknummer)
     block_abfrage: Modus,                         // Karteikarten / Eingabe / Auswahl
+    frage_nr: u64,                                // Zähler der gestellten Fragen (Sitzung)
+    zuletzt_gefragt: HashMap<String, u64>,        // Vokabel-Schlüssel → Nummer der letzten Frage
 
     // Import
     import_pfad: String,
@@ -472,6 +489,8 @@ impl Default for VokabelApp {
             block_groesse: 10,
             bloecke_gewaehlt: HashSet::new(),
             block_abfrage: Modus::Eingabe,
+            frage_nr: 0,
+            zuletzt_gefragt: HashMap::new(),
             import_pfad: String::new(),
             import_sprache: String::new(),
             import_name: String::new(),
@@ -555,6 +574,11 @@ impl VokabelApp {
     /// "Aktiv" = gehört schon zum Wortschatz: wurde schon versucht
     /// oder als neues Wort ins Training aufgenommen.
     fn ist_aktiv(&self, p: (usize, usize)) -> bool {
+        // Blöcke-Modus: Die Auswahl der Blöcke ersetzt die Serien-Schranke,
+        // alle Wörter der gewählten Blöcke sind sofort im Wortschatz.
+        if self.modus == Modus::Bloecke {
+            return true;
+        }
         self.dateien[p.0].eintraege[p.1].attempts > 0
             || (!self.freigegeben.is_empty() && self.freigegeben.contains(&self.eintrag_key(p)))
     }
@@ -666,8 +690,22 @@ impl VokabelApp {
 
         // Gewichte mit kleinem Zufallsfaktor berechnen
         let mut gewichte: Vec<f64> = Vec::with_capacity(kandidaten.len());
+        let block = self.modus == Modus::Bloecke;
+        let n = pool.len().max(1) as f64;
         for &(d, e) in &kandidaten {
-            let g = gewicht(&self.dateien[d].eintraege[e]);
+            let mut g = if block {
+                gewicht_block(&self.dateien[d].eintraege[e])
+            } else {
+                gewicht(&self.dateien[d].eintraege[e])
+            };
+            if block {
+                // Je länger ein Wort nicht dran war (gemessen in Fragen, relativ zur
+                // Poolgröße), desto größer das Gewicht. So kommen wirklich alle Wörter dran.
+                let key = self.eintrag_key((d, e));
+                let zuletzt = self.zuletzt_gefragt.get(&key).copied().unwrap_or(0);
+                let alter = self.frage_nr.saturating_sub(zuletzt) as f64;
+                g *= 1.0 + (alter / n).min(BLOCK_MAX_ALTER_BONUS);
+            }
             let faktor = 1.0 + ZUFALLSFAKTOR * (2.0 * self.rng.float() - 1.0);
             gewichte.push(g * faktor);
         }
@@ -700,6 +738,9 @@ impl VokabelApp {
 
         let neu = self.waehle_naechste(&pool);
         self.aktuell = Some(neu);
+        self.frage_nr += 1;
+        let key = self.eintrag_key(neu);
+        self.zuletzt_gefragt.insert(key, self.frage_nr);
 
         self.vorwaerts = match self.richtung {
             Richtung::Vor => true,
@@ -1338,10 +1379,15 @@ impl eframe::App for VokabelApp {
 
                 let (wortschatz, gesamt) = self.wortschatz_groesse();
                 let serien_limit = limit_fuer(wortschatz);
+                let serie_text = if self.modus == Modus::Bloecke {
+                    format!("Serie: {}", self.streak)
+                } else {
+                    format!("Serie: {} (neue Wörter ab {})", self.streak, serien_limit)
+                };
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "Diese Sitzung: ✔ {}   ✘ {}   |   Serie: {} (neue Wörter ab {})",
-                        self.richtig, self.falsch, self.streak, serien_limit
+                        "Diese Sitzung: ✔ {}   ✘ {}   |   {}",
+                        self.richtig, self.falsch, serie_text
                     ));
                     if ui.small_button("Zurücksetzen").clicked() {
                         self.richtig = 0;
